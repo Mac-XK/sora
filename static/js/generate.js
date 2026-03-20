@@ -685,6 +685,7 @@
     const model = String(m || '');
     const isVideo = model.startsWith('sora-video') || model.startsWith('sora2');
     const isImage = model.startsWith('sora-image') || model.startsWith('gpt-image');
+    const isAvatarCreate = model === 'avatar-create';
     const orientation = /portrait/i.test(model) ? 'portrait' : /landscape/i.test(model) ? 'landscape' : '';
     const duration =
       /20s/i.test(model) ? '20s' :
@@ -696,7 +697,61 @@
       /720p/i.test(model) ? '720p' :
       /480p/i.test(model) ? '480p' :
       /360p/i.test(model) ? '360p' : '';
-    return { isVideo, isImage, orientation, duration, quality };
+    return { isVideo, isImage, isAvatarCreate, orientation, duration, quality };
+  };
+
+  const getUploadPolicy = (modelValue = '') => {
+    const info = parseModelId(modelValue);
+    if (info.isAvatarCreate) {
+      return {
+        accept: 'video/*',
+        allowImage: false,
+        allowVideo: true,
+        helperText: '当前模型仅支持上传视频素材'
+      };
+    }
+    if (info.isVideo || info.isImage) {
+      return {
+        accept: 'image/*',
+        allowImage: true,
+        allowVideo: false,
+        helperText: info.isVideo ? '当前模型仅支持上传图片素材作为参考图/首帧' : '当前模型仅支持上传图片素材'
+      };
+    }
+    return {
+      accept: 'image/*,video/*',
+      allowImage: true,
+      allowVideo: true,
+      helperText: ''
+    };
+  };
+
+  const detectUploadKind = ({ file = null, fileDataUrl = '' } = {}) => {
+    if (file) {
+      const type = String(file.type || '');
+      if (type.startsWith('image')) return 'image';
+      if (type.startsWith('video')) return 'video';
+    }
+    const url = String(fileDataUrl || '');
+    if (!url) return '';
+    if (url.startsWith('data:image')) return 'image';
+    if (url.startsWith('data:video') || url.startsWith('data:application')) return 'video';
+    if (/\.(png|jpg|jpeg|webp)(?:\?|#|$)/i.test(url)) return 'image';
+    if (/\.(mp4|mov|m4v|webm)(?:\?|#|$)/i.test(url)) return 'video';
+    return '';
+  };
+
+  const getUploadValidationMessage = ({ modelValue = '', file = null, fileDataUrl = '' } = {}) => {
+    const policy = getUploadPolicy(modelValue);
+    const kind = detectUploadKind({ file, fileDataUrl });
+    if (!kind) return '';
+    if (kind === 'image' && !policy.allowImage) {
+      return '当前模型不支持图片素材，请改用视频素材，或切换到普通图片/视频生成模型。';
+    }
+    if (kind === 'video' && !policy.allowVideo) {
+      return '当前模型不支持直接上传视频素材。普通图片/视频生成仅支持图片素材；视频素材请使用 avatar-create 或 Remix 链接。';
+    }
+    return '';
   };
 
   const humanizeOrientation = (v = '') => (v === 'portrait' ? '竖屏' : v === 'landscape' ? '横屏' : v === 'square' ? '方图' : '');
@@ -714,7 +769,7 @@
     } else if (info.isImage) {
       meta.push('图片');
       if (info.orientation) meta.push(humanizeOrientation(info.orientation));
-    } else if (value === 'avatar-create') {
+    } else if (info.isAvatarCreate) {
       meta.push('角色卡');
     }
     if (/兼容/.test(text) || value.startsWith('sora2-')) meta.push('兼容');
@@ -908,6 +963,7 @@
     syncModelPickerStateFromSelect();
     renderModelPicker();
     saveForm();
+    syncMainUploadUI({ quiet: true });
     renderFilePreview();
   };
 
@@ -959,6 +1015,42 @@
     });
   };
 
+  const localizeKnownErrorMessage = (raw, meta = {}) => {
+    const text = String(raw || '').trim();
+    const code = String(meta.code || '').trim();
+    if (!text && !code) return '';
+
+    const concurrentMatch = text.match(/You already have (\d+) generations? in progress/i);
+    if (code === 'too_many_concurrent_tasks' || concurrentMatch) {
+      const count = concurrentMatch ? concurrentMatch[1] : '';
+      return `当前已有${count || ''}个任务正在生成中，请等待现有任务完成后再试。`.replace('已有个', '已有');
+    }
+
+    const resolutionMatch = text.match(/Support for generating at\s+(\d+p)\s+is currently disabled/i);
+    if (code === 'resolution_disabled' || resolutionMatch) {
+      const resolution = resolutionMatch ? resolutionMatch[1] : (meta.requested_resolution || '');
+      return `当前账号或上游暂不支持 ${resolution || '该分辨率'} 生成，请切换其它清晰度后再试。`;
+    }
+
+    if (code === 'user_error' || /Upstream task failed \(user_error\)/i.test(text)) {
+      return '当前账号或参数组合被上游拒绝，请更换模型、分辨率、时长，或稍后再试。';
+    }
+
+    if (/network error/i.test(text)) {
+      return '网络错误，请检查服务状态或稍后重试。';
+    }
+
+    if (/Failed to connect|ECONNRESET|ECONNABORTED|ENETUNREACH/i.test(text)) {
+      return '连接上游失败，请检查网络、代理或服务状态。';
+    }
+
+    if (/timed out|timeout|AbortError|aborted/i.test(text)) {
+      return '请求超时，可能上游仍在处理中，请稍后重试。';
+    }
+
+    return text;
+  };
+
   const humanizeUpstreamError = (raw) => {
     const text = String(raw?.message || raw?.error?.message || raw || '').trim();
 
@@ -978,6 +1070,7 @@
     const code = err && err.code ? String(err.code) : '';
     const param = err && err.param ? String(err.param) : '';
     const msg = err && err.message ? String(err.message) : '';
+    const details = err && err.details && typeof err.details === 'object' ? err.details : {};
     const merged = (msg || text || '').trim();
 
     // 典型：地区限制（用户最常见困惑点之一）
@@ -1004,6 +1097,15 @@
         type: 'error',
         title: 'Cloudflare 拦截',
         message: '触发 Cloudflare 风控拦截。\n解决：更换更“干净”的出口 IP/代理，或降低并发与请求频率。'
+      };
+    }
+
+    const localized = localizeKnownErrorMessage(merged, { code, param, ...details });
+    if (localized) {
+      return {
+        type: /限制|拒绝|失败|错误|超时/.test(localized) ? 'error' : 'warn',
+        title: '生成失败',
+        message: localized
       };
     }
 
@@ -1173,19 +1275,23 @@
       }
     }
 
+    const uploadPolicy = getUploadPolicy(modelId);
     const chips = [];
     if (mixed) chips.push({ text: '混合选择：建议不要图/视频混用（容易跑偏）', kind: 'warn' });
-    if (modelInfo.isImage && vidCount > 0) chips.push({ text: '图片模型 + 视频素材：视频不会被使用', kind: 'warn' });
+    if (vidCount > 0 && !uploadPolicy.allowVideo) chips.push({ text: '当前模型不支持视频素材', kind: 'warn' });
+    if (imgCount > 0 && !uploadPolicy.allowImage) chips.push({ text: '当前模型不支持图片素材', kind: 'warn' });
     if (modelInfo.isVideo && imgCount > 0 && !promptText) chips.push({ text: '图片首帧但提示词为空：结果可能与图无关', kind: 'warn' });
     if (currentRecommendedModel && currentRecommendedModel !== modelId) chips.push({ text: `推荐模型：${currentRecommendedModel}`, kind: 'info' });
     if (!chips.length) chips.push({ text: '已就绪', kind: 'ok' });
     renderChips(filePreviewHints, chips);
 
     // Banner：只保留最关键一句，避免信息噪声
-    if (modelInfo.isVideo && imgCount > 0 && !promptText) {
+    if (vidCount > 0 && !uploadPolicy.allowVideo) {
+      setBannerText('提示：当前模型不支持直接上传视频素材。普通图片/视频生成只支持图片素材；视频素材请使用 avatar-create 或 Remix 链接。');
+    } else if (imgCount > 0 && !uploadPolicy.allowImage) {
+      setBannerText('提示：当前模型只支持视频素材。请改传视频文件，或切换到普通图片/视频生成模型。');
+    } else if (modelInfo.isVideo && imgCount > 0 && !promptText) {
       setBannerText('提示：你上传了图片但没写提示词。图片只是“参考/首帧”，建议补一句你希望画面发生什么（动作/镜头/风格），否则容易跑偏。');
-    } else if (modelInfo.isImage && vidCount > 0) {
-      setBannerText('提示：你上传的是视频，但当前模型是“图片”。视频不会参与生成；请切换到视频模型或换成图片文件。');
     } else if (mixed) {
       setBannerText('提示：你同时选了图片和视频。建议分开跑（同一批只放同类型文件），可减少异常与不相关结果。');
     } else {
@@ -2861,6 +2967,17 @@
       const contentArr = [];
       if (promptSend) contentArr.push({ type: 'text', text: promptSend });
 
+      const uploadValidationMessage = getUploadValidationMessage({
+        modelValue: job.model,
+        file: job.file || null,
+        fileDataUrl: job.fileDataUrl || ''
+      });
+      if (uploadValidationMessage) {
+        updateTask(taskId, { status: 'error', message: uploadValidationMessage, progress: 0 });
+        showToast(uploadValidationMessage, 'error', { title: '模型/素材不匹配', duration: 5200 });
+        return;
+      }
+
       // 读文件（可能比较慢）
       try {
         if (job.file) {
@@ -3392,7 +3509,7 @@
           if (retryableSubmit) {
             const retryCount = attempt; // 第 1 次失败 -> 重试 1；第 2 次失败 -> 重试 2 ...
             const delay = Math.min(1500 * Math.pow(2, Math.min(retryCount - 1, 5)), 15000);
-            const brief = String(msg || '未知错误').replace(/\s+/g, ' ').slice(0, 120);
+            const brief = localizeKnownErrorMessage(String(msg || '未知错误').replace(/\s+/g, ' ').slice(0, 120));
             updateTask(taskId, {
               status: 'retrying',
               retryMode: 'submit',
@@ -3411,7 +3528,7 @@
           }
           const timeout =
             /Failed to connect|timed out|Timeout|ETIMEDOUT|ENETUNREACH|ECONNABORTED|AbortError|aborted/i.test(msg);
-          const message = timeout ? '请求等待超时，可能上游仍在处理，请稍后重试' : msg;
+          const message = timeout ? '请求等待超时，可能上游仍在处理，请稍后重试' : localizeKnownErrorMessage(msg);
           log('错误: ' + message);
           updateTask(taskId, {
             status: 'error',
@@ -3657,11 +3774,12 @@
     if (!dropzone) return;
     const t = getBatchType();
     const files = getMainFiles();
+    const policy = getUploadPolicy(modelSelect?.value || '');
     if (!files.length) {
       dropzone.textContent =
         t === 'single'
-          ? '拖拽文件到这里，或点击选择（单次仅 1 个文件）'
-          : '拖拽文件到这里，或点击选择（支持多文件）';
+          ? `拖拽${policy.allowVideo && !policy.allowImage ? '视频' : '图片'}到这里，或点击选择（单次仅 1 个文件）`
+          : `拖拽${policy.allowVideo && !policy.allowImage ? '视频' : '图片'}到这里，或点击选择（支持多文件）`;
       return;
     }
     const first = files[0];
@@ -3867,6 +3985,10 @@
 
   const syncMainUploadUI = (opts = { quiet: true }) => {
     ensureMainFilePickerMode(getBatchType(), { quiet: !!(opts && opts.quiet) });
+    if (fileInput) {
+      const policy = getUploadPolicy(modelSelect?.value || '');
+      fileInput.accept = policy.accept || 'image/*,video/*';
+    }
     syncDropzoneText();
     renderMainFileList();
     syncQuickModeBar();
@@ -4979,6 +5101,7 @@
 
     // ===== 发送前 UX 预检（自用优先：减少“选了素材但没生效”的误解） =====
     const modelInfo = parseModelId(model);
+    const uploadPolicy = getUploadPolicy(model);
     const hasVideoFile = files.some((f) => (f.type || '').startsWith('video'));
     const hasImageFile = files.some((f) => (f.type || '').startsWith('image'));
     const mixedFiles = hasVideoFile && hasImageFile;
@@ -4991,12 +5114,20 @@
       });
     }
 
-    // 图片模型 + 视频文件：视频不会被后端用于图片生成（容易误会）
-    if ((batchType === 'single' || batchType === 'same_prompt_files') && files.length && modelInfo.isImage && hasVideoFile) {
-      showToast('当前是图片模型，但你上传了视频：视频不会参与图片生成（已继续）', 'warn', {
+    if ((batchType === 'single' || batchType === 'same_prompt_files') && files.length && hasVideoFile && !uploadPolicy.allowVideo) {
+      showToast('当前模型不支持直接上传视频素材。普通图片/视频生成仅支持图片素材；视频素材请使用 avatar-create 或 Remix 链接。', 'error', {
         title: '模型/素材不匹配',
-        duration: 4200
+        duration: 5200
       });
+      return;
+    }
+
+    if ((batchType === 'single' || batchType === 'same_prompt_files') && files.length && hasImageFile && !uploadPolicy.allowImage) {
+      showToast('当前模型只支持视频素材。请改传视频文件，或切换到普通图片/视频生成模型。', 'error', {
+        title: '模型/素材不匹配',
+        duration: 5200
+      });
+      return;
     }
 
     // 视频模型 + 图片首帧 + 空提示：最典型“与图无关”触发条件

@@ -382,9 +382,42 @@ class GenerationHandler:
             return False
         if "phone_number_required" in error_str:
             return False
+        if "user_error" in error_str:
+            return False
+        if "resolution_disabled" in error_str:
+            return False
 
         # 其他所有错误都可以重试
         return True
+
+    def _extract_task_failure_message(self, task_resp: Dict[str, Any]) -> str:
+        """Build a readable failure message from upstream task payload."""
+        error_message = task_resp.get("error_message")
+        if error_message:
+            return error_message
+
+        failure_reason = task_resp.get("failure_reason")
+        moderation = task_resp.get("moderation_result") or {}
+        moderation_type = moderation.get("type")
+
+        parts = []
+        if failure_reason:
+            parts.append(f"Upstream task failed ({failure_reason})")
+        else:
+            parts.append("Generation failed")
+
+        if moderation_type and moderation_type != "passed":
+            parts.append(f"moderation={moderation_type}")
+
+        operation = task_resp.get("operation")
+        if operation:
+            parts.append(f"operation={operation}")
+
+        model = task_resp.get("model")
+        if model:
+            parts.append(f"model={model}")
+
+        return " | ".join(parts)
 
     def _process_character_username(self, username_hint: str) -> str:
         """Process character username from API response
@@ -1165,8 +1198,22 @@ class GenerationHandler:
                                 return
 
                             if status == "failed":
-                                error_msg = task_resp.get("error_message", "Generation failed")
+                                error_msg = self._extract_task_failure_message(task_resp)
                                 await self.db.update_task(task_id, "failed", progress_pct, error_message=error_msg)
+                                if log_id and start_time:
+                                    duration = time.time() - start_time
+                                    await self.db.update_request_log(
+                                        log_id,
+                                        response_body=json.dumps({
+                                            "error": error_msg,
+                                            "task_id": task_id,
+                                            "status": status,
+                                            "failure_reason": task_resp.get("failure_reason"),
+                                            "moderation_result": task_resp.get("moderation_result")
+                                        }),
+                                        status_code=400,
+                                        duration=duration
+                                    )
                                 raise Exception(error_msg)
 
                             await self.db.update_task(task_id, "processing", progress_pct)
@@ -1544,8 +1591,22 @@ class GenerationHandler:
                                     return
 
                             elif status == "failed":
-                                error_msg = task_resp.get("error_message", "Generation failed")
+                                error_msg = self._extract_task_failure_message(task_resp)
                                 await self.db.update_task(task_id, "failed", progress, error_message=error_msg)
+                                if log_id and start_time:
+                                    duration = time.time() - start_time
+                                    await self.db.update_request_log(
+                                        log_id,
+                                        response_body=json.dumps({
+                                            "error": error_msg,
+                                            "task_id": task_id,
+                                            "status": status,
+                                            "failure_reason": task_resp.get("failure_reason"),
+                                            "moderation_result": task_resp.get("moderation_result")
+                                        }),
+                                        status_code=400,
+                                        duration=duration
+                                    )
                                 raise Exception(error_msg)
 
                             elif status == "processing":

@@ -1257,12 +1257,7 @@ class SoraClient:
         使用 CurlMime 对象上传文件（curl_cffi 的正确方式）
         参考：https://curl-cffi.readthedocs.io/en/latest/quick_start.html#uploads
         """
-        # 检测图片类型
-        mime_type = "image/png"
-        if filename.lower().endswith('.jpg') or filename.lower().endswith('.jpeg'):
-            mime_type = "image/jpeg"
-        elif filename.lower().endswith('.webp'):
-            mime_type = "image/webp"
+        detected_filename, mime_type = self._detect_image_file_info(image_data, filename)
 
         # 创建 CurlMime 对象
         mp = CurlMime()
@@ -1271,14 +1266,14 @@ class SoraClient:
         mp.addpart(
             name="file",
             content_type=mime_type,
-            filename=filename,
+            filename=detected_filename,
             data=image_data
         )
 
         # 添加文件名字段
         mp.addpart(
             name="file_name",
-            data=filename.encode('utf-8')
+            data=detected_filename.encode('utf-8')
         )
 
         result = await self._make_request(
@@ -1290,6 +1285,33 @@ class SoraClient:
             use_image_upload_proxy=True
         )
         return result["id"]
+
+    def _detect_image_file_info(self, image_data: bytes, filename: str = "image.png") -> tuple[str, str]:
+        """Infer image filename and MIME type from magic bytes.
+
+        The frontend often sends a base64 data URL without the original filename.
+        If we always upload it as `image.png`, JPEG/WebP files can be rejected by upstream
+        with `image_parse_error` because the declared MIME/type does not match the bytes.
+        """
+        lower_name = (filename or "image.png").lower()
+
+        if image_data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image.png", "image/png"
+        if image_data.startswith(b"\xff\xd8\xff"):
+            return "image.jpg", "image/jpeg"
+        if image_data.startswith(b"RIFF") and image_data[8:12] == b"WEBP":
+            return "image.webp", "image/webp"
+        if image_data.startswith((b"GIF87a", b"GIF89a")):
+            return "image.gif", "image/gif"
+
+        # Fallback to filename extension if magic bytes are not recognized
+        if lower_name.endswith((".jpg", ".jpeg")):
+            return filename, "image/jpeg"
+        if lower_name.endswith(".webp"):
+            return filename, "image/webp"
+        if lower_name.endswith(".gif"):
+            return filename, "image/gif"
+        return filename, "image/png"
     
     async def generate_image(self, prompt: str, token: str, width: int = 360,
                             height: int = 360, media_id: Optional[str] = None, token_id: Optional[int] = None) -> str:
@@ -1344,11 +1366,18 @@ class SoraClient:
             legacy_inpaint_items = []
             operation = "simple_compose"
             if media_id:
-                operation = "remix"
                 legacy_inpaint_items = [{
                     "type": "image",
                     "frame_index": 0,
-                    "upload_media_id": media_id
+                    "preset_id": None,
+                    "generation_id": None,
+                    "upload_media_id": media_id,
+                    "uploaded_file_id": None,
+                    "reference_id": None,
+                    "source_start_frame": 0,
+                    "source_end_frame": 0,
+                    "crop_bounds": None,
+                    "cameo_file_id": None,
                 }]
 
             width = width or (640 if orientation == "landscape" else 360)

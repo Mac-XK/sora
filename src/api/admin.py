@@ -28,6 +28,90 @@ scheduler = None
 # Store active admin tokens (in production, use Redis or database)
 active_admin_tokens = set()
 
+
+async def _serialize_token(token: Token) -> dict:
+    """Serialize token data for admin UI, including runtime concurrency state."""
+    stats = await db.get_token_stats(token.id)
+
+    configured_video_limit = token.video_concurrency if token.video_concurrency and token.video_concurrency > 0 else None
+    video_remaining = None
+    if concurrency_manager:
+        video_remaining = await concurrency_manager.get_video_remaining(token.id)
+    if configured_video_limit is not None and video_remaining is None:
+        video_remaining = configured_video_limit
+
+    video_used = None
+    if configured_video_limit is not None and video_remaining is not None:
+        video_used = max(configured_video_limit - video_remaining, 0)
+
+    now = datetime.now()
+    if token.is_expired:
+        runtime_state = "expired"
+        runtime_text = "已失效"
+    elif not token.is_active:
+        runtime_state = "inactive"
+        runtime_text = "已禁用"
+    elif not token.video_enabled:
+        runtime_state = "video_disabled"
+        runtime_text = "视频已关闭"
+    elif token.sora2_supported is False:
+        runtime_state = "unsupported"
+        runtime_text = "不支持 Sora"
+    elif token.sora2_cooldown_until and token.sora2_cooldown_until > now:
+        runtime_state = "cooldown"
+        runtime_text = "Sora 冷却中"
+    elif configured_video_limit is not None and video_remaining is not None and video_remaining <= 0:
+        runtime_state = "concurrency_exhausted"
+        runtime_text = "视频并发耗尽"
+    else:
+        runtime_state = "available"
+        runtime_text = "可用"
+
+    return {
+        "id": token.id,
+        "token": token.token,  # 完整的Access Token
+        "st": token.st,  # 完整的Session Token
+        "rt": token.rt,  # 完整的Refresh Token
+        "client_id": token.client_id,  # Client ID
+        "proxy_url": token.proxy_url,  # Proxy URL
+        "email": token.email,
+        "name": token.name,
+        "remark": token.remark,
+        "expiry_time": token.expiry_time.isoformat() if token.expiry_time else None,
+        "is_active": token.is_active,
+        "cooled_until": token.cooled_until.isoformat() if token.cooled_until else None,
+        "created_at": token.created_at.isoformat() if token.created_at else None,
+        "last_used_at": token.last_used_at.isoformat() if token.last_used_at else None,
+        "use_count": token.use_count,
+        "image_count": stats.image_count if stats else 0,
+        "video_count": stats.video_count if stats else 0,
+        "error_count": stats.error_count if stats else 0,
+        # 订阅信息
+        "plan_type": token.plan_type,
+        "plan_title": token.plan_title,
+        "subscription_end": token.subscription_end.isoformat() if token.subscription_end else None,
+        # Sora2信息
+        "sora2_supported": token.sora2_supported,
+        "sora2_invite_code": token.sora2_invite_code,
+        "sora2_redeemed_count": token.sora2_redeemed_count,
+        "sora2_total_count": token.sora2_total_count,
+        "sora2_remaining_count": token.sora2_remaining_count,
+        "sora2_cooldown_until": token.sora2_cooldown_until.isoformat() if token.sora2_cooldown_until else None,
+        # 功能开关
+        "image_enabled": token.image_enabled,
+        "video_enabled": token.video_enabled,
+        # 并发限制
+        "image_concurrency": token.image_concurrency,
+        "video_concurrency": token.video_concurrency,
+        "video_concurrency_remaining": video_remaining,
+        "video_concurrency_used": video_used,
+        "video_runtime_state": runtime_state,
+        "video_runtime_text": runtime_text,
+        # 过期和禁用信息
+        "is_expired": token.is_expired,
+        "disabled_reason": token.disabled_reason
+    }
+
 def set_dependencies(tm: TokenManager, pm: ProxyManager, database: Database, gh=None, cm: ConcurrencyManager = None, sched=None):
     """Set dependencies"""
     global token_manager, proxy_manager, db, generation_handler, concurrency_manager, scheduler
@@ -217,47 +301,7 @@ async def get_tokens(token: str = Depends(verify_admin_token)) -> List[dict]:
     result = []
 
     for token in tokens:
-        stats = await db.get_token_stats(token.id)
-        result.append({
-            "id": token.id,
-            "token": token.token,  # 完整的Access Token
-            "st": token.st,  # 完整的Session Token
-            "rt": token.rt,  # 完整的Refresh Token
-            "client_id": token.client_id,  # Client ID
-            "proxy_url": token.proxy_url,  # Proxy URL
-            "email": token.email,
-            "name": token.name,
-            "remark": token.remark,
-            "expiry_time": token.expiry_time.isoformat() if token.expiry_time else None,
-            "is_active": token.is_active,
-            "cooled_until": token.cooled_until.isoformat() if token.cooled_until else None,
-            "created_at": token.created_at.isoformat() if token.created_at else None,
-            "last_used_at": token.last_used_at.isoformat() if token.last_used_at else None,
-            "use_count": token.use_count,
-            "image_count": stats.image_count if stats else 0,
-            "video_count": stats.video_count if stats else 0,
-            "error_count": stats.error_count if stats else 0,
-            # 订阅信息
-            "plan_type": token.plan_type,
-            "plan_title": token.plan_title,
-            "subscription_end": token.subscription_end.isoformat() if token.subscription_end else None,
-            # Sora2信息
-            "sora2_supported": token.sora2_supported,
-            "sora2_invite_code": token.sora2_invite_code,
-            "sora2_redeemed_count": token.sora2_redeemed_count,
-            "sora2_total_count": token.sora2_total_count,
-            "sora2_remaining_count": token.sora2_remaining_count,
-            "sora2_cooldown_until": token.sora2_cooldown_until.isoformat() if token.sora2_cooldown_until else None,
-            # 功能开关
-            "image_enabled": token.image_enabled,
-            "video_enabled": token.video_enabled,
-            # 并发限制
-            "image_concurrency": token.image_concurrency,
-            "video_concurrency": token.video_concurrency,
-            # 过期和禁用信息
-            "is_expired": token.is_expired,
-            "disabled_reason": token.disabled_reason
-        })
+        result.append(await _serialize_token(token))
 
     return result
 
@@ -372,6 +416,28 @@ async def test_token(token_id: int, token: str = Depends(verify_admin_token)):
         }
 
         return response
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/api/tokens/{token_id}/reset-runtime")
+async def reset_token_runtime(token_id: int, token: str = Depends(verify_admin_token)):
+    """Reset runtime concurrency counters for a token."""
+    try:
+        token_data = await db.get_token(token_id)
+        if not token_data:
+            raise HTTPException(status_code=404, detail="Token not found")
+
+        if concurrency_manager:
+            await concurrency_manager.reset_token(
+                token_id,
+                image_concurrency=token_data.image_concurrency if token_data.image_concurrency is not None else -1,
+                video_concurrency=token_data.video_concurrency if token_data.video_concurrency is not None else -1
+            )
+
+        return {"success": True, "message": "Token 运行时并发已重置"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 

@@ -318,6 +318,11 @@ curl -X POST "http://localhost:8080/v1/chat/completions" \
   }'
 ```
 
+> **说明：**
+> - 图生视频请使用 `content` 数组，并传入 `image_url`
+> - 图片建议使用 `jpeg` / `png` / `webp`
+> - 当前项目已对齐 Sora 网页端的图片上传流程；`jpeg` 不需要手动改成 `png`
+
 **视频Remix（基于已有视频继续创作）**
 
 * 提示词内包含remix分享链接或id即可
@@ -337,6 +342,82 @@ curl -X POST "http://localhost:8080/v1/chat/completions" \
     "stream": true
   }'
 ```
+
+### 图生视频调试示例
+
+当你怀疑“文生视频可以，图生视频失败”时，推荐先用最小 `curl` 请求直接调接口，这样可以快速区分：
+
+- 是前端页面问题
+- 是图片上传问题
+- 还是上游账号/并发/分辨率限制
+
+先把图片转成 Base64：
+
+```bash
+IMAGE_B64=$(base64 < image.jpg | tr -d '\n')
+```
+
+再直接调图生视频：
+
+```bash
+curl -N -X POST "http://localhost:8080/v1/chat/completions" \
+  -H "Authorization: Bearer han1234" \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"model\": \"sora-video-portrait-5s-360p\",
+    \"stream\": true,
+    \"messages\": [
+      {
+        \"role\": \"user\",
+        \"content\": [
+          {
+            \"type\": \"text\",
+            \"text\": \"让图片动起来\"
+          },
+          {
+            \"type\": \"image_url\",
+            \"image_url\": {
+              \"url\": \"data:image/jpeg;base64,${IMAGE_B64}\"
+            }
+          }
+        ]
+      }
+    ]
+  }"
+```
+
+如果你只是想快速验证图片上传链路是否正常，看到下面两段输出就说明“图片上传”已经过了，后面的问题通常是上游任务限制而不是图片本身：
+
+```text
+**Image Upload Begins**
+Image uploaded successfully. Proceeding to generation...
+```
+
+### 图生视频排错
+
+如果带图视频失败，优先看这几类情况：
+
+1. `too_many_concurrent_tasks`
+   表示该账号当前已有任务在生成中，需要等现有任务结束后再试。
+
+2. `resolution_disabled`
+   表示当前账号或上游暂时不支持所选分辨率。建议切换到其它清晰度后重试。
+
+3. `user_error`
+   表示当前账号、模型、图片参数组合被上游拒绝。通常不是图片解析失败，而是上游任务创建后被拒绝。
+
+管理后台排查建议：
+
+- 打开“请求日志”，查看最近一条 `generate_video`
+- 如果 `status_code = -1`，说明任务还在处理中或排队中
+- 如果 `status_code = 400 / 429 / 500`，直接查看详情里的错误信息
+- 如果任务表显示失败，但日志里只有 `Generation failed`，建议升级到最新代码，当前版本会把 `user_error / resolution_disabled / too_many_concurrent_tasks` 写回日志
+
+账号限制说明：
+
+- `ChatGPT Free` 账号的带图视频限制最多，最容易碰到并发和参数限制
+- 是否支持某个清晰度、时长、图生视频组合，取决于上游实时权限，不是静态固定值
+- 同一个账号在官网能排队，不代表 API 侧任意时刻也能立即再创建一个新任务
 
 **视频分镜**
 
@@ -455,111 +536,108 @@ Sora2API 支持**视频角色生成**功能。
 
 #### 功能说明
 
-- **角色创建**: 如果只有视频，无prompt，则生成角色自动提取角色信息，输出角色名
-- **角色生成**: 有视频、prompt，则上传视频创建角色，使用角色和prompt进行生成，输出视频
+- **角色创建**：使用 `avatar-create` 模型上传视频，创建角色卡
+- **角色生成视频**：先创建角色卡，再在普通 `sora-video-*` 模型里通过 `@username` 使用角色继续生成视频
+
+> **当前推荐流程：**
+> 1. 先创建角色卡
+> 2. 记下返回的 `username`
+> 3. 再用普通视频模型，在提示词里写 `@username`
+
+> **注意：**
+> - 角色卡创建素材建议使用真实、清晰、主体明确、带音轨的短视频
+> - 纯色测试视频、无音轨视频、异常素材很容易被上游拒绝
+> - 角色卡创建成功后，前端面板也可以直接在左侧角色卡列表里挂载，不一定非要手写 `@username`
 
 #### API调用（OpenAI标准格式，需要使用流式）
 
-**场景 1: 仅创建角色（不生成视频）**
+**场景 1：创建角色卡**
 
-上传视频提取角色信息，获取角色名称和头像。
+上传视频提取角色信息，获取角色名、`character_id`、`cameo_id`。
+
+```bash
+VIDEO_B64=$(base64 < role.mp4 | tr -d '\n')
+
+curl -N -X POST "http://localhost:8080/v1/chat/completions" \
+  -H "Authorization: Bearer han1234" \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"model\": \"avatar-create\",
+    \"messages\": [
+      {
+        \"role\": \"user\",
+        \"content\": [
+          {
+            \"type\": \"video_url\",
+            \"video_url\": {
+              \"url\": \"data:video/mp4;base64,${VIDEO_B64}\"
+            }
+          }
+        ]
+      }
+    ],
+    \"stream\": true
+  }"
+```
+
+成功时会在流式响应里看到类似内容：
+
+```text
+角色创建成功，角色名@your_username
+Character ID：...
+Cameo ID：...
+```
+
+**场景 2：使用角色卡生成视频**
+
+角色卡创建成功后，使用普通视频模型，并在提示词里带上 `@username`。
 
 ```bash
 curl -X POST "http://localhost:8080/v1/chat/completions" \
   -H "Authorization: Bearer han1234" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "sora-video-landscape-10s-360p",
+    "model": "sora-video-portrait-5s-360p",
     "messages": [
       {
         "role": "user",
-        "content": [
-          {
-            "type": "video_url",
-            "video_url": {
-              "url": "data:video/mp4;base64,<base64_encoded_video_data>"
-            }
-          }
-        ]
+        "content": "@your_username 角色做一个跳舞的动作"
       }
     ],
     "stream": true
   }'
 ```
 
-**场景 2: 创建角色并生成视频**
+**场景 3：通过 generation_id 创建角色卡**
 
-上传视频创建角色，然后使用该角色生成新视频。
+如果你已经有一个成功视频的 `generation_id`（如 `gen_xxx`），也可以直接创建角色卡：
 
 ```bash
 curl -X POST "http://localhost:8080/v1/chat/completions" \
   -H "Authorization: Bearer han1234" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "sora-video-landscape-10s-360p",
+    "model": "avatar-create",
     "messages": [
       {
         "role": "user",
-        "content": [
-          {
-            "type": "video_url",
-            "video_url": {
-              "url": "data:video/mp4;base64,<base64_encoded_video_data>"
-            }
-          },
-          {
-            "type": "text",
-            "text": "角色做一个跳舞的动作"
-          }
-        ]
+        "content": "gen_xxx"
       }
     ],
     "stream": true
   }'
 ```
 
-#### Python 代码示例
+#### 角色卡调试建议
 
-```python
-import requests
-import base64
+- 如果返回 `Failed to extract audio`
+  说明视频缺少可提取音轨，建议换一个带音轨的真实视频样本
 
-# 读取视频文件并编码为 Base64
-with open("video.mp4", "rb") as f:
-    video_data = base64.b64encode(f.read()).decode("utf-8")
+- 如果返回 `Upload may violate our content policies`
+  说明素材被上游内容策略拒绝，建议换真实、清晰、主体明确的短视频
 
-# 仅创建角色
-response = requests.post(
-    "http://localhost:8080/v1/chat/completions",
-    headers={
-        "Authorization": "Bearer han1234",
-        "Content-Type": "application/json"
-    },
-    json={
-        "model": "sora-video-landscape-10s-360p",
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "video_url",
-                        "video_url": {
-                            "url": f"data:video/mp4;base64,{video_data}"
-                        }
-                    }
-                ]
-            }
-        ],
-        "stream": True
-    },
-    stream=True
-)
-
-# 处理流式响应
-for line in response.iter_lines():
-    if line:
-        print(line.decode("utf-8"))
-```
+- 如果返回 `No available tokens for character creation`
+  说明当前没有可用视频 token，先去管理台确认 token 是否处于活跃状态
 
 ---
 
